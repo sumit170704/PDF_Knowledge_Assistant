@@ -40,6 +40,14 @@ def get_collection():
     return chromadb.PersistentClient(path="./chroma_db").get_or_create_collection("pdf_chunks")
 
 
+def get_api_key():
+    try:
+        secret = st.secrets.get("OPENROUTER_API_KEY")
+    except Exception:
+        secret = None
+    return secret or os.getenv("OPENROUTER_API_KEY")
+
+
 def make_chunks(text, size=800, overlap=150):
     words, chunks, start = text.split(), [], 0
     while start < len(words):
@@ -118,7 +126,7 @@ else:
                 submitted = st.form_submit_button("Get answer", type="primary", use_container_width=True)
 
             if submitted:
-                key = os.getenv("OPENROUTER_API_KEY")
+                key = get_api_key()
                 if not question.strip():
                     st.warning("Enter a question first.")
                 elif not key:
@@ -130,19 +138,18 @@ else:
                             vector = model.encode_query(question)
                             result = collection.query(
                                 query_embeddings=[vector.tolist()],
-                                n_results=min(5, len(saved["ids"])),
+                                n_results=min(3, len(saved["ids"])),
                                 where={"document_id": doc_id},
                                 include=["documents", "metadatas"],
                             )
                             docs, metas = result["documents"][0], result["metadatas"][0]
-                            context = "\n\n".join(
-                                f"[PDF page {m['page_number']}]\n{d}" for d, m in zip(docs, metas)
-                            )
+                            context = "\n\n".join(docs)
                             response = OpenAI(
                                 api_key=key, base_url="https://openrouter.ai/api/v1"
                             ).chat.completions.create(
                                 model="openrouter/free",
                                 temperature=0.1,
+                                stream=True,
                                 messages=[
                                     {
                                         "role": "system",
@@ -154,8 +161,9 @@ else:
                                             "about this document.' If it is about the PDF but the excerpts do not "
                                             "support an answer, reply exactly: 'I could not find the answer in the "
                                             "uploaded PDF. Please ask about a topic covered in the document.' Otherwise, "
-                                            "give a clear, direct answer and cite every factual claim as [Page N], using "
-                                            "only page numbers in the excerpts. Never guess or invent citations."
+                                            "give a clear, direct answer. Keep simple factual answers brief; give "
+                                            "complete detail for explanations and multi-part questions. Do not include "
+                                            "page numbers. Never guess."
                                         ),
                                     },
                                     {"role": "user", "content": f"PDF excerpts:\n{context}\n\nQuestion: {question}"},
@@ -164,11 +172,17 @@ else:
 
                         st.subheader("Answer")
                         with st.container(border=True):
-                            st.markdown(response.choices[0].message.content or "No answer was returned.")
-                        with st.expander("View source excerpts"):
-                            for text, meta in zip(docs, metas):
-                                st.markdown(f"**Page {meta['page_number']}**")
-                                st.write(text)
+                            answer_box = st.empty()
+                            answer_box.caption("Generating answer...")
+                            answer = ""
+                            for part in response:
+                                text = part.choices[0].delta.content
+                                if text:
+                                    answer += text
+                                    answer_box.markdown(answer)
+                            if not answer:
+                                answer_box.markdown("No answer was returned.")
+                        
                     except Exception as error:
                         st.error(f"Could not generate an answer. Check your connection or free API limits. Details: {error}")
     except Exception as error:
